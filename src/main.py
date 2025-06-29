@@ -796,7 +796,20 @@ class FairnessExperiment:
 
         if method == "task_vector":
             for alpha in [.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
-                result_dict = fairness_metrics[alpha]
+                result = fairness_metrics[alpha]
+                result_dict = {
+                    "overall_accuracy": result.accuracy,
+                    "demographic_parity": result.demographic_parity,
+                    "equalized_odds": result.equalized_odds,
+                    "equal_opportunity": result.equal_opportunity,
+                }
+                for group, metrics in result.group_metrics.items():
+                    result_dict[f"{group}_accuracy"] = metrics["accuracy"]
+                    result_dict[f"{group}_precision"] = metrics["precision"]
+                    result_dict[f"{group}_recall"] = metrics["recall"]
+                    result_dict[f"{group}_f1"] = metrics["f1"]
+                    result_dict[f"{group}_tp"] = metrics["tp"]
+                    result_dict[f"{group}_tn"] = metrics["tn"]
                 result_dict["scale_factor"] = alpha
                 wandb.log(result_dict)
         else:
