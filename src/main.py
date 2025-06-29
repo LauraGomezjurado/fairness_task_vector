@@ -785,7 +785,21 @@ class FairnessExperiment:
         exp_key = f"{method}_{dataset}_{model_name.split('/')[-1]}"
         self.results[exp_key] = fairness_metrics
 
-        wandb.log(fairness_metrics)
+        results_dict = {
+            "overall_accuracy": fairness_metrics.accuracy,
+            "demographic_parity": fairness_metrics.demographic_parity,
+            "equalized_odds": fairness_metrics.equalized_odds,
+            "equal_opportunity": fairness_metrics.equal_opportunity,
+        }
+        for group, metrics in fairness_metrics.group_metrics.items():
+            results_dict[f"{group}_accuracy"] = metrics["accuracy"]
+            results_dict[f"{group}_precision"] = metrics["precision"]
+            results_dict[f"{group}_recall"] = metrics["recall"]
+            results_dict[f"{group}_f1"] = metrics["f1"]
+            results_dict[f"{group}_tp"] = metrics["tp"]
+            results_dict[f"{group}_tn"] = metrics["tn"]
+
+        wandb.log(results_dict)
         
         # Print results
         self.print_results(fairness_metrics)
