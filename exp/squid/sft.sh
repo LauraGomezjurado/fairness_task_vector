@@ -9,7 +9,7 @@
 # ======== Module, Virtualenv and Other Dependencies ======
 # プロジェクトルートディレクトリを変数として設定
 ROOT_DIR="/sqfs/home/u6c686/workspace/fairness_distilbert"
-source ${ROOT_DIR}/exps/envs/squid_env.sh
+source ${ROOT_DIR}/exp/env/squid_env.sh
 echo "PYTHON Environment: $PYTHON_PATH"
 export PYTHONPATH=${ROOT_DIR}
 export PATH=$PYTHON_PATH:$PATH
@@ -27,7 +27,7 @@ EPOCHS="1"
 cd "${ROOT_DIR}"
 
 #========== Python 実行 ==========
-python3 src/main.py \
+python3 -m src.main \
     --method             "$METHOD" \
     --output_dir         "$OUTPUT_DIR" \
     --sample_frac        "$SAMPLE_FRAC" \
