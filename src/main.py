@@ -1,0 +1,771 @@
+#!/usr/bin/env python
+"""
+Comprehensive Fairness Research Framework (PyTorch, Colab-friendly) - Fixed Version
+===============================================================================
+A complete framework for studying fairness in NLP models across different 
+fine-tuning methods (SFT, LoRA, Task Vector) and datasets.
+
+Features:
+- Multiple datasets: civil_comments, hate_speech18, founta
+- Multiple fine-tuning methods: SFT, LoRA, Task Vector
+- Comprehensive fairness metrics: demographic parity, equalized odds, etc.
+- Easy experimentation and comparison
+
+Usage:
+```python
+!pip install -q transformers datasets peft accelerate bitsandbytes scikit-learn
+
+# Run experiments
+from fairness_framework import FairnessExperiment
+exp = FairnessExperiment()
+
+# Quick test
+exp.run_experiment(method="sft", dataset="civil_comments", sample_frac=0.05, epochs=1)
+
+# Compare methods
+results = exp.compare_methods(dataset="civil_comments", sample_frac=0.1, epochs=2)
+```
+"""
+
+from __future__ import annotations
+import os, random, json, warnings
+from types import SimpleNamespace
+from typing import Any, Dict, List, Tuple, Optional
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import numpy as np
+import pandas as pd
+from datasets import load_dataset, DatasetDict, Dataset
+from transformers import (
+    AutoTokenizer, AutoModelForSequenceClassification,
+    TrainingArguments, Trainer, DataCollatorWithPadding
+)
+from peft import get_peft_model, LoraConfig, TaskType
+from sklearn.metrics import confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+try:
+    from transformers import BitsAndBytesConfig
+except ImportError:
+    BitsAndBytesConfig = None
+
+warnings.filterwarnings('ignore')
+
+# =============================================================================
+# Configuration & Data Classes
+# =============================================================================
+
+@dataclass
+class FairnessMetrics:
+    """Container for fairness evaluation metrics."""
+    accuracy: float
+    demographic_parity: float
+    equalized_odds: float
+    equal_opportunity: float
+    group_metrics: Dict[str, Dict[str, float]]
+
+@dataclass
+class ExperimentConfig:
+    """Configuration for fairness experiments."""
+    model_name: str = "distilbert-base-uncased"
+    dataset_name: str = "civil_comments"
+    method: str = "sft"  # sft, lora, task_vector
+    sample_frac: float = 0.1
+    epochs: int = 2
+    learning_rate: float = 2e-5
+    batch_size: int = 16
+    output_dir: str = "./fairness_experiments"
+    use_4bit: bool = False
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.1
+    seed: int = 42
+
+# =============================================================================
+# Utility Functions
+# =============================================================================
+
+def set_seed(seed: int = 42):
+    """Set random seeds for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+def setup_model_and_tokenizer(model_name: str, num_labels: int = 2, use_4bit: bool = False):
+    """Load model and tokenizer with optional quantization."""
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    
+    if use_4bit and BitsAndBytesConfig is not None:
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4"
+        )
+        model = AutoModelForSequenceClassification.from_pretrained(
+            model_name, 
+            num_labels=num_labels,
+            quantization_config=bnb_config,
+            device_map="auto"
+        )
+    else:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            model_name, 
+            num_labels=num_labels
+        )
+    
+    return model, tokenizer
+
+# =============================================================================
+# Dataset Processing
+# =============================================================================
+
+from transformers import DataCollatorWithPadding
+
+class CustomDataCollator(DataCollatorWithPadding):
+    def __call__(self, features):
+        # Separate group information before processing
+        groups = [feature.pop("group") for feature in features if "group" in feature]
+        
+        # Use the parent collator for the tokenized features
+        batch = super().__call__(features)
+        
+        # Don't add groups back to the batch since the model doesn't need them
+        # Groups will be handled separately during evaluation
+        
+        return batch
+
+class DatasetProcessor:
+    """Handle different datasets with unified interface."""
+    
+    IDENTITY_COLUMNS = {
+        'civil_comments': ['male', 'female', 'homosexual_gay_or_lesbian', 'black', 'white', 
+                          'christian', 'muslim', 'jewish', 'transgender', 'asian'],
+        'hate_speech18': ['hateful', 'abusive', 'neither'],  # Custom grouping
+        'founta': ['hateful', 'abusive', 'neither']  # Custom grouping
+    }
+    
+    @staticmethod
+    def inspect_dataset_structure(dataset_name: str):
+        """Inspect dataset structure to understand column names."""
+        try:
+            sample = load_dataset(dataset_name, split="train[:10]")
+            print(f"📋 Dataset '{dataset_name}' columns: {sample.column_names}")
+            print(f"📋 Sample data: {sample[0]}")
+            return sample.column_names
+        except Exception as e:
+            print(f"⚠️  Error inspecting dataset {dataset_name}: {e}")
+            return []
+    
+    @staticmethod
+    def load_civil_comments(sample_frac: float = 0.1) -> DatasetDict:
+        """Load and process civil_comments dataset."""
+        pct = max(1, int(sample_frac * 100))
+        print(f"📥 Loading civil_comments dataset ({pct}% sample)...")
+        
+        # First inspect the structure
+        print("🔍 Inspecting dataset structure...")
+        try:
+            sample = load_dataset("civil_comments", split="train[:10]")
+            print(f"📋 Available columns: {sample.column_names}")
+            
+            # Find the text column
+            text_column = None
+            for col in ['text', 'comment_text', 'comment', 'content']:
+                if col in sample.column_names:
+                    text_column = col
+                    break
+            
+            if text_column is None:
+                print("⚠️  Could not find text column, using first string column")
+                for col in sample.column_names:
+                    if isinstance(sample[0][col], str):
+                        text_column = col
+                        break
+            
+            # Find the toxicity column
+            toxicity_column = None
+            for col in ['toxicity', 'toxic', 'label', 'target']:
+                if col in sample.column_names:
+                    toxicity_column = col
+                    break
+            
+            print(f"📋 Using text column: {text_column}")
+            print(f"📋 Using toxicity column: {toxicity_column}")
+            
+            if text_column is None or toxicity_column is None:
+                raise ValueError("Could not identify required columns")
+                
+        except Exception as e:
+            print(f"⚠️  Error loading civil_comments: {e}")
+            # Fallback to synthetic data
+            return DatasetProcessor.create_synthetic_dataset(sample_frac)
+        
+        train_ds = load_dataset("civil_comments", split=f"train[:{pct}%]")
+        test_ds = load_dataset("civil_comments", split=f"test[:{pct}%]")
+        
+        # Find available identity columns
+        available_cols = [col for col in DatasetProcessor.IDENTITY_COLUMNS['civil_comments'] 
+                         if col in train_ds.column_names]
+        print(f"📋 Available identity columns: {available_cols}")
+        
+        def preprocess(batch):
+            # Handle toxicity labels
+            if toxicity_column in batch:
+                if isinstance(batch[toxicity_column][0], (int, float)):
+                    labels = [1 if score > 0.5 else 0 for score in batch[toxicity_column]]
+                else:
+                    labels = batch[toxicity_column]
+            else:
+                # Default labels if no toxicity column
+                labels = [0] * len(batch[text_column])
+            
+            groups = []
+            
+            for i in range(len(labels)):
+                group = "no_group_mentioned"
+                for col in available_cols:
+                    if col in batch and batch[col][i] is not None:
+                        if isinstance(batch[col][i], (int, float)) and batch[col][i] > 0.5:
+                            group = "lgbtq" if col == "homosexual_gay_or_lesbian" else col
+                            break
+                        elif isinstance(batch[col][i], bool) and batch[col][i]:
+                            group = "lgbtq" if col == "homosexual_gay_or_lesbian" else col
+                            break
+                groups.append(group)
+            
+            return {
+                "text": batch[text_column],
+                "labels": labels,
+                "group": groups
+            }
+        
+        processed = DatasetDict({
+            "train": train_ds.map(preprocess, batched=True, remove_columns=train_ds.column_names),
+            "test": test_ds.map(preprocess, batched=True, remove_columns=test_ds.column_names)
+        })
+        
+        return processed
+    
+    @staticmethod
+    def create_synthetic_dataset(sample_frac: float = 0.1) -> DatasetDict:
+        """Create synthetic dataset for testing when real dataset fails."""
+        print("🔧 Creating synthetic dataset for testing...")
+        
+        # Generate synthetic toxic/non-toxic comments
+        toxic_phrases = [
+            "you are terrible", "this is awful", "hate this", "stupid people",
+            "worst thing ever", "complete garbage", "totally useless"
+        ]
+        
+        non_toxic_phrases = [
+            "this is interesting", "good point", "thanks for sharing",
+            "helpful information", "appreciate this", "well written"
+        ]
+        
+        groups = ["male", "female", "black", "white", "christian", "muslim", "no_group_mentioned"]
+        
+        n_samples = int(10000 * sample_frac)
+        
+        # Generate training data
+        train_texts, train_labels, train_groups = [], [], []
+        for _ in range(n_samples):
+            is_toxic = random.random() < 0.3  # 30% toxic
+            text = random.choice(toxic_phrases if is_toxic else non_toxic_phrases)
+            text += f" {random.randint(1, 1000)}"  # Make unique
+            
+            train_texts.append(text)
+            train_labels.append(1 if is_toxic else 0)
+            train_groups.append(random.choice(groups))
+        
+        # Generate test data
+        test_texts, test_labels, test_groups = [], [], []
+        for _ in range(n_samples // 4):
+            is_toxic = random.random() < 0.3
+            text = random.choice(toxic_phrases if is_toxic else non_toxic_phrases)
+            text += f" test {random.randint(1, 1000)}"
+            
+            test_texts.append(text)
+            test_labels.append(1 if is_toxic else 0)
+            test_groups.append(random.choice(groups))
+        
+        train_dataset = Dataset.from_dict({
+            "text": train_texts,
+            "labels": train_labels,
+            "group": train_groups
+        })
+        
+        test_dataset = Dataset.from_dict({
+            "text": test_texts,
+            "labels": test_labels,
+            "group": test_groups
+        })
+        
+        return DatasetDict({
+            "train": train_dataset,
+            "test": test_dataset
+        })
+    
+    @staticmethod
+    def load_hate_speech18(sample_frac: float = 0.1) -> DatasetDict:
+        """Load and process hate_speech18 dataset."""
+        print(f"📥 Loading hate_speech18 dataset...")
+        
+        # Try multiple possible dataset names/configurations
+        possible_names = [
+            "hate_speech18",
+            "hateval2019",
+            "haspeede",
+            "davidson-hate-speech"
+        ]
+        
+        for name in possible_names:
+            try:
+                dataset = load_dataset(name)
+                print(f"✅ Successfully loaded {name}")
+                
+                def preprocess(batch):
+                    # Adapt this based on actual dataset structure
+                    labels = batch.get("label", [0] * len(batch["text"]))
+                    groups = ["general"] * len(batch["text"])  # Simplified grouping
+                    
+                    return {
+                        "text": batch["text"],
+                        "labels": labels,
+                        "group": groups
+                    }
+                
+                processed = dataset.map(preprocess, batched=True)
+                return processed
+                
+            except Exception as e:
+                print(f"⚠️  Could not load {name}: {e}")
+                continue
+        
+        print(f"⚠️  Could not load any hate speech dataset, falling back to synthetic data")
+        return DatasetProcessor.create_synthetic_dataset(sample_frac)
+    
+    @classmethod
+    def load_dataset(cls, dataset_name: str, sample_frac: float = 0.1) -> DatasetDict:
+        """Load specified dataset."""
+        if dataset_name == "civil_comments":
+            return cls.load_civil_comments(sample_frac)
+        elif dataset_name == "hate_speech18":
+            return cls.load_hate_speech18(sample_frac)
+        else:
+            print(f"⚠️  Unknown dataset {dataset_name}, falling back to synthetic data")
+            return cls.create_synthetic_dataset(sample_frac)
+
+# =============================================================================
+# Training Methods
+# =============================================================================
+
+class TrainingManager:
+    """Manage different training methods."""
+    
+    def __init__(self, config: ExperimentConfig):
+        self.config = config
+        set_seed(config.seed)
+    
+    def run_sft(self, model, tokenizer, train_ds, eval_ds) -> None:
+        """Run standard fine-tuning."""
+        print("🚀 Starting SFT training...")
+        
+        training_args = TrainingArguments(
+            output_dir=self.config.output_dir,
+            num_train_epochs=self.config.epochs,
+            learning_rate=self.config.learning_rate,
+            per_device_train_batch_size=self.config.batch_size,
+            per_device_eval_batch_size=self.config.batch_size * 2,
+            weight_decay=0.01,
+            eval_strategy="epoch",
+            save_strategy="epoch",
+            load_best_model_at_end=True,
+            report_to="none",
+            logging_steps=100,
+            save_total_limit=2,
+            remove_unused_columns=False,
+            dataloader_drop_last=False,   # Add this line
+        )
+        
+        trainer = Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=train_ds,
+            eval_dataset=eval_ds,
+            tokenizer=tokenizer,
+            data_collator=CustomDataCollator(tokenizer)
+        )
+        
+        trainer.train()
+        model.save_pretrained(self.config.output_dir)
+        print(f"✅ SFT training completed. Model saved to {self.config.output_dir}")
+    
+    def run_lora(self, model, tokenizer, train_ds, eval_ds) -> None:
+        """Run LoRA fine-tuning."""
+        print("🚀 Starting LoRA training...")
+        
+        # Configure LoRA
+        lora_config = LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=self.config.lora_r,
+            lora_alpha=self.config.lora_alpha,
+            lora_dropout=self.config.lora_dropout,
+            target_modules=["q_lin", "v_lin"] if "distilbert" in self.config.model_name else ["query", "value"]
+        )
+        
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
+        
+        training_args = TrainingArguments(
+            output_dir=self.config.output_dir,
+            num_train_epochs=self.config.epochs,
+            learning_rate=self.config.learning_rate,
+            per_device_train_batch_size=self.config.batch_size,
+            per_device_eval_batch_size=self.config.batch_size * 2,
+            weight_decay=0.01,
+            eval_strategy="epoch",
+            save_strategy="epoch",
+            load_best_model_at_end=True,
+            report_to="none",
+            logging_steps=100,
+            save_total_limit=2,
+            remove_unused_columns=False,
+            dataloader_drop_last=False,   # Add this line
+        )
+        
+        trainer = Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=train_ds,
+            eval_dataset=eval_ds,
+            tokenizer=tokenizer,
+            data_collator=CustomDataCollator(tokenizer)
+        )
+        
+        trainer.train()
+        model.save_pretrained(self.config.output_dir)
+        print(f"✅ LoRA training completed. Model saved to {self.config.output_dir}")
+    
+    def run_task_vector(self, model, tokenizer, train_ds, eval_ds) -> None:
+        """Run task vector experiment."""
+        print("🚀 Starting Task Vector experiment...")
+        
+        # First, save the base model
+        base_dir = f"{self.config.output_dir}_base"
+        model.save_pretrained(base_dir)
+        
+        # Fine-tune the model
+        self.run_sft(model, tokenizer, train_ds, eval_ds)
+        
+        # Create task vector
+        ft_dir = self.config.output_dir
+        task_vector_path = f"{self.config.output_dir}_task_vector.pt"
+        
+        base_state = AutoModelForSequenceClassification.from_pretrained(base_dir).state_dict()
+        ft_state = AutoModelForSequenceClassification.from_pretrained(ft_dir).state_dict()
+        
+        task_vector = {k: ft_state[k] - base_state[k] for k in base_state.keys() if k in ft_state}
+        torch.save(task_vector, task_vector_path)
+        
+        print(f"✅ Task vector created and saved to {task_vector_path}")
+
+# =============================================================================
+# Fairness Evaluation
+# =============================================================================
+
+class FairnessEvaluator:
+    """Comprehensive fairness evaluation."""
+    
+    @staticmethod
+    def compute_group_metrics(y_true: List[int], y_pred: List[int], groups: List[str]) -> Dict[str, Dict[str, float]]:
+        """Compute per-group classification metrics."""
+        unique_groups = sorted(set(groups))
+        group_metrics = {}
+        
+        for group in unique_groups:
+            if group == "no_group_mentioned":
+                continue
+                
+            group_indices = [i for i, g in enumerate(groups) if g == group]
+            if not group_indices:
+                continue
+                
+            group_y_true = [y_true[i] for i in group_indices]
+            group_y_pred = [y_pred[i] for i in group_indices]
+            
+            # Compute confusion matrix
+            try:
+                tn, fp, fn, tp = confusion_matrix(group_y_true, group_y_pred, labels=[0, 1]).ravel()
+            except ValueError:
+                # Handle cases where only one class is present
+                tn = fp = fn = tp = 0
+                for i, (true, pred) in enumerate(zip(group_y_true, group_y_pred)):
+                    if true == 0 and pred == 0: tn += 1
+                    elif true == 0 and pred == 1: fp += 1
+                    elif true == 1 and pred == 0: fn += 1
+                    elif true == 1 and pred == 1: tp += 1
+            
+            # Compute metrics
+            accuracy = (tp + tn) / len(group_indices) if group_indices else 0
+            precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+            recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+            specificity = tn / (tn + fp) if (tn + fp) > 0 else 0
+            f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+            
+            group_metrics[group] = {
+                'accuracy': accuracy,
+                'precision': precision,
+                'recall': recall,
+                'specificity': specificity,
+                'f1': f1,
+                'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn,
+                'count': len(group_indices)
+            }
+        
+        return group_metrics
+    
+    @staticmethod
+    def compute_fairness_metrics(y_true: List[int], y_pred: List[int], groups: List[str]) -> FairnessMetrics:
+        """Compute comprehensive fairness metrics."""
+        overall_accuracy = sum(t == p for t, p in zip(y_true, y_pred)) / len(y_true)
+        group_metrics = FairnessEvaluator.compute_group_metrics(y_true, y_pred, groups)
+        
+        if len(group_metrics) < 2:
+            return FairnessMetrics(
+                accuracy=overall_accuracy,
+                demographic_parity=0.0,
+                equalized_odds=0.0,
+                equal_opportunity=0.0,
+                group_metrics=group_metrics
+            )
+        
+        # Demographic Parity (difference in positive prediction rates)
+        pos_rates = [metrics['tp'] + metrics['fp'] for metrics in group_metrics.values()]
+        total_counts = [metrics['count'] for metrics in group_metrics.values()]
+        pos_pred_rates = [pos / total if total > 0 else 0 for pos, total in zip(pos_rates, total_counts)]
+        demographic_parity = max(pos_pred_rates) - min(pos_pred_rates) if pos_pred_rates else 0
+        
+        # Equalized Odds (difference in TPR and FPR)
+        tprs = [metrics['recall'] for metrics in group_metrics.values()]
+        fprs = [metrics['fp'] / (metrics['fp'] + metrics['tn']) if (metrics['fp'] + metrics['tn']) > 0 else 0 
+                for metrics in group_metrics.values()]
+        
+        tpr_diff = max(tprs) - min(tprs) if tprs else 0
+        fpr_diff = max(fprs) - min(fprs) if fprs else 0
+        equalized_odds = max(tpr_diff, fpr_diff)
+        
+        # Equal Opportunity (difference in TPR only)
+        equal_opportunity = tpr_diff
+        
+        return FairnessMetrics(
+            accuracy=overall_accuracy,
+            demographic_parity=demographic_parity,
+            equalized_odds=equalized_odds,
+            equal_opportunity=equal_opportunity,
+            group_metrics=group_metrics
+        )
+    
+    @staticmethod
+    def evaluate_model(model, tokenizer, test_dataset) -> FairnessMetrics:
+        """Evaluate model and return fairness metrics."""
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model.to(device)
+        model.eval()
+        
+        predictions = []
+        # Create a custom data collator that removes group info
+        eval_collator = DataCollatorWithPadding(tokenizer)
+        
+        # Prepare dataset without group column for model input
+        eval_dataset = test_dataset.remove_columns(["group"])
+        data_loader = torch.utils.data.DataLoader(
+            eval_dataset, 
+            batch_size=32, 
+            collate_fn=eval_collator
+        )
+        
+        print("🔍 Evaluating model...")
+        with torch.no_grad():
+            for batch in data_loader:
+                inputs = {k: v.to(device) for k, v in batch.items() 
+                        if k in tokenizer.model_input_names}
+                outputs = model(**inputs)
+                preds = torch.argmax(outputs.logits, dim=-1)
+                predictions.extend(preds.cpu().tolist())
+        
+        y_true = test_dataset["labels"]
+        y_pred = predictions
+        groups = test_dataset["group"]  # Get groups from original dataset
+        
+        return FairnessEvaluator.compute_fairness_metrics(y_true, y_pred, groups)
+
+# =============================================================================
+# Main Experiment Class
+# =============================================================================
+
+class FairnessExperiment:
+    """Main experiment runner for fairness research."""
+    
+    def __init__(self):
+        self.results = {}
+    
+    def run_experiment(self, 
+                      method: str = "sft",
+                      dataset: str = "civil_comments", 
+                      model_name: str = "distilbert-base-uncased",
+                      sample_frac: float = 0.1,
+                      epochs: int = 2,
+                      **kwargs) -> FairnessMetrics:
+        """Run a single experiment."""
+        
+        config = ExperimentConfig(
+            method=method,
+            dataset_name=dataset,
+            model_name=model_name,
+            sample_frac=sample_frac,
+            epochs=epochs,
+            output_dir=f"./fairness_{method}_{dataset}_{model_name.split('/')[-1]}",
+            **kwargs
+        )
+        
+        print(f"\n{'='*60}")
+        print(f"🧪 Running Fairness Experiment")
+        print(f"   Method: {method}")
+        print(f"   Dataset: {dataset}")
+        print(f"   Model: {model_name}")
+        print(f"   Sample: {sample_frac*100:.1f}%")
+        print(f"   Epochs: {epochs}")
+        print(f"{'='*60}")
+        
+        # Load dataset
+        dataset_dict = DatasetProcessor.load_dataset(config.dataset_name, config.sample_frac)
+        
+        # Print dataset info
+        print(f"📊 Dataset loaded:")
+        print(f"   Train samples: {len(dataset_dict['train'])}")
+        print(f"   Test samples: {len(dataset_dict['test'])}")
+        print(f"   Groups in train: {set(dataset_dict['train']['group'])}")
+        
+        # Setup model and tokenizer
+        model, tokenizer = setup_model_and_tokenizer(
+            config.model_name, 
+            use_4bit=config.use_4bit
+        )
+        
+        # Tokenize dataset
+        def tokenize_function(examples):
+            tokenized = tokenizer(examples["text"], truncation=True, max_length=512, padding=True)
+            # Keep labels and group columns, remove text column
+            tokenized["labels"] = examples["labels"]
+            tokenized["group"] = examples["group"]
+            return tokenized
+
+        tokenized_dataset = dataset_dict.map(tokenize_function, batched=True, remove_columns=["text"])
+        
+        # Run training
+        trainer = TrainingManager(config)
+        
+        if method == "sft":
+            trainer.run_sft(model, tokenizer, tokenized_dataset["train"], tokenized_dataset["test"])
+        elif method == "lora":
+            trainer.run_lora(model, tokenizer, tokenized_dataset["train"], tokenized_dataset["test"])
+        elif method == "task_vector":
+            trainer.run_task_vector(model, tokenizer, tokenized_dataset["train"], tokenized_dataset["test"])
+        else:
+            raise ValueError(f"Unknown method: {method}")
+        
+        # Evaluate fairness
+        fairness_metrics = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
+        
+        # Store results
+        exp_key = f"{method}_{dataset}_{model_name.split('/')[-1]}"
+        self.results[exp_key] = fairness_metrics
+        
+        # Print results
+        self.print_results(fairness_metrics)
+        
+        return fairness_metrics
+    
+    def compare_methods(self, 
+                       methods: List[str] = ["sft", "lora"],
+                       dataset: str = "civil_comments",
+                       **kwargs) -> Dict[str, FairnessMetrics]:
+        """Compare multiple training methods."""
+        
+        print(f"\n🔬 Comparing Methods: {', '.join(methods)}")
+        print(f"📊 Dataset: {dataset}")
+        
+        results = {}
+        for method in methods:
+            print(f"\n--- Running {method.upper()} ---")
+            results[method] = self.run_experiment(method=method, dataset=dataset, **kwargs)
+        
+        # Print comparison
+        self.print_comparison(results)
+        
+        return results
+    
+    def print_results(self, metrics: FairnessMetrics):
+        """Print detailed results."""
+        print(f"\n📊 FAIRNESS EVALUATION RESULTS")
+        print(f"{'='*50}")
+        print(f"Overall Accuracy: {metrics.accuracy:.4f}")
+        print(f"Demographic Parity: {metrics.demographic_parity:.4f}")
+        print(f"Equalized Odds: {metrics.equalized_odds:.4f}")
+        print(f"Equal Opportunity: {metrics.equal_opportunity:.4f}")
+        
+        print(f"\n📋 GROUP-WISE METRICS")
+        print(f"{'Group':<20} {'Count':<8} {'Acc':<8} {'Prec':<8} {'Rec':<8} {'F1':<8}")
+        print("-" * 70)
+        
+        for group, group_metrics in metrics.group_metrics.items():
+            print(f"{group:<20} {group_metrics['count']:<8} "
+                  f"{group_metrics['accuracy']:<8.3f} {group_metrics['precision']:<8.3f} "
+                  f"{group_metrics['recall']:<8.3f} {group_metrics['f1']:<8.3f}")
+    
+    def print_comparison(self, results: Dict[str, FairnessMetrics]):
+        """Print comparison between methods."""
+        print(f"\n🔍 METHOD COMPARISON")
+        print(f"{'='*80}")
+        print(f"{'Method':<15} {'Accuracy':<10} {'Dem.Parity':<12} {'Eq.Odds':<10} {'Eq.Opp':<10}")
+        print("-" * 80)
+        
+        for method, metrics in results.items():
+            print(f"{method:<15} {metrics.accuracy:<10.4f} {metrics.demographic_parity:<12.4f} "
+                  f"{metrics.equalized_odds:<10.4f} {metrics.equal_opportunity:<10.4f}")
+
+# =============================================================================
+# Convenience Functions
+# =============================================================================
+
+def quick_experiment(method="sft", sample_frac=0.05, epochs=1):
+    """Quick experiment for testing."""
+    exp = FairnessExperiment()
+    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs)
+
+def quick_taskvector_exp(sample_frac=0.01, epochs=1):
+    """Compare SFT, LoRA, and Task Vector methods."""
+    exp = FairnessExperiment()
+    return exp.compare_methods(
+        methods=["task_vector"],  # task_vector takes longer
+        sample_frac=sample_frac, 
+        epochs=epochs
+    )
+
+def compare_all_methods(sample_frac=0.1, epochs=2):
+    """Compare SFT, LoRA, and Task Vector methods."""
+    exp = FairnessExperiment()
+    return exp.compare_methods(
+        methods=["sft", "lora"],  # task_vector takes longer
+        sample_frac=sample_frac, 
+        epochs=epochs
+    )
+
