@@ -46,7 +46,7 @@ from peft import get_peft_model, LoraConfig, TaskType
 from sklearn.metrics import confusion_matrix, classification_report
 import matplotlib.pyplot as plt
 import seaborn as sns
-
+import argparse
 try:
     from transformers import BitsAndBytesConfig
 except ImportError:
@@ -686,6 +686,7 @@ class FairnessExperiment:
                       model_name: str = "distilbert-base-uncased",
                       sample_frac: float = 0.1,
                       epochs: int = 2,
+                      output_dir: str = "./fairness_results",
                       **kwargs) -> FairnessMetrics:
         """Run a single experiment."""
         
@@ -695,7 +696,7 @@ class FairnessExperiment:
             model_name=model_name,
             sample_frac=sample_frac,
             epochs=epochs,
-            output_dir=f"./fairness_{method}_{dataset}_{model_name.split('/')[-1]}",
+            output_dir=output_dir,
             **kwargs
         )
         
@@ -809,26 +810,39 @@ class FairnessExperiment:
 # Convenience Functions
 # =============================================================================
 
-def quick_experiment(method="sft", sample_frac=0.05, epochs=1):
+def quick_experiment(method="sft", sample_frac=0.05, epochs=1, output_dir="./fairness_results"):
     """Quick experiment for testing."""
     exp = FairnessExperiment()
-    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs)
+    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs, output_dir=output_dir)
 
-def quick_taskvector_exp(sample_frac=0.01, epochs=1):
+def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_results"):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
         methods=["task_vector"],  # task_vector takes longer
         sample_frac=sample_frac, 
-        epochs=epochs
+        epochs=epochs,
+        output_dir=output_dir
     )
 
-def compare_all_methods(sample_frac=0.1, epochs=2):
+def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_results"):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
         methods=["sft", "lora"],  # task_vector takes longer
         sample_frac=sample_frac, 
-        epochs=epochs
+        epochs=epochs,
+        output_dir=output_dir
     )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Fairness Experiment Runner")
+    parser.add_argument("--method", type=str, default="sft", help="Training method (sft, lora, task_vector)")
+    parser.add_argument("--sample_frac", type=float, default=0.01, help="Sample fraction")
+    parser.add_argument("--epochs", type=int, default=1, help="Number of epochs")
+    parser.add_argument("--output_dir", type=str, default="./fairness_results", help="Output directory")
+    args = parser.parse_args()
+
+    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir)
 
