@@ -544,10 +544,11 @@ class TrainingManager:
 
         # 4. Apply the summed task vector to the original model
         for scale_factor in [.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
-            print("--- Applying summed task vector to base model ---")
+            print(f"--- Applying summed task vector (scale={scale_factor}) to base model ---")
             final_model_device = model.device
             new_state_dict = {
-                k: base_state[k].to(final_model_device) + summed_task_vector.get(k, 0).to(final_model_device) 
+                # base + (scale_factor * delta)
+                k: base_state[k].to(final_model_device) + (scale_factor * summed_task_vector.get(k, 0)).to(final_model_device) 
                 for k in base_state.keys()
             }
             model.load_state_dict(new_state_dict)
@@ -558,6 +559,9 @@ class TrainingManager:
             model.save_pretrained(task_vector_save_dir)
         
             print(f"✅ Task vector summation complete. Final model updated and saved to {task_vector_save_dir}")
+
+        # Restore save_dir so that external code (e.g., evaluation) points to the correct base output dir
+        self.save_dir = original_save_dir
 
 # =============================================================================
 # Fairness Evaluation
