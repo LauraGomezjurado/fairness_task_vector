@@ -748,6 +748,7 @@ class FairnessExperiment:
             config.model_name, 
             use_4bit=config.use_4bit
         )
+        print(f"Model loaded")
         
         # Tokenize dataset
         def tokenize_function(examples):
@@ -758,9 +759,13 @@ class FairnessExperiment:
             return tokenized
 
         tokenized_dataset = dataset_dict.map(tokenize_function, batched=True, remove_columns=["text"])
-        
+        print(f"Dataset tokenized")
+
         # Run training
         trainer = TrainingManager(config)
+        print(f"Training manager initialized")
+
+        print(f"Running {method} training")
         
         if method == "sft":
             trainer.run_sft(model, tokenizer, tokenized_dataset["train"], tokenized_dataset["test"])
