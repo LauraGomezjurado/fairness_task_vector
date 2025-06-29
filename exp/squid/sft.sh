@@ -1,10 +1,10 @@
 #!/bin/bash
 #------- qsub option -----------
-#PBS -q DBG            #バッチリクエストを投入するキュー名の指定
+#PBS -q SQUID            #バッチリクエストを投入するキュー名の指定
 #PBS --group=K2508      #所属するグループ名
 #PBS -m b                #バッチリクエスト実行開始時にメールを送信
 #PBS -l gpunum_job=1
-#PBS -l elapstim_req=00:10:00   #ジョブの最大実行時間の要求値  1時間の例
+#PBS -l elapstim_req=03:00:00   #ジョブの最大実行時間の要求値  1時間の例
 
 # ======== Module, Virtualenv and Other Dependencies ======
 # プロジェクトルートディレクトリを変数として設定
