@@ -812,6 +812,7 @@ class FairnessExperiment:
                     result_dict[f"{group}_tn"] = metrics["tn"]
                 result_dict["scale_factor"] = alpha
                 wandb.log(result_dict)
+                self.print_results(result)
         else:
             results_dict = {
                 "overall_accuracy": fairness_metrics.accuracy,
@@ -829,9 +830,9 @@ class FairnessExperiment:
 
             wandb.log(results_dict)
         
-        # Print results
-        self.print_results(fairness_metrics)
-        
+            # Print results
+            self.print_results(fairness_metrics)
+            
         return fairness_metrics
     
     def compare_methods(self, 
