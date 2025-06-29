@@ -455,27 +455,90 @@ class TrainingManager:
         print(f"✅ LoRA training completed. Model saved to {self.config.output_dir}")
     
     def run_task_vector(self, model, tokenizer, train_ds, eval_ds) -> None:
-        """Run task vector experiment."""
+        """Run task vector experiment by training on each group and summing vectors."""
         print("🚀 Starting Task Vector experiment...")
+        from dataclasses import replace
+
+        # 1. Save the base model state in memory
+        base_state = {k: v.clone().cpu() for k, v in model.state_dict().items()}
         
-        # First, save the base model
-        base_dir = f"{self.config.output_dir}_base"
-        model.save_pretrained(base_dir)
+        # Get unique groups from the training data
+        unique_groups = sorted(list(set(train_ds['group'])))
+        print(f"Found groups for task vector training: {unique_groups}")
+
+        task_vectors = []
+
+        # 2. Train a model for each group and calculate its task vector
+        for group in unique_groups:
+            if group == "no_group_mentioned":
+                print(f"Skipping group '{group}' for task vector calculation.")
+                continue
+
+            print(f"\n--- Training for group: {group} ---")
+            
+            # Filter dataset for the current group
+            group_train_ds = train_ds.filter(lambda example: example['group'] == group, load_from_cache_file=False)
+            
+            if len(group_train_ds) == 0:
+                print(f"Skipping group '{group}' due to no samples.")
+                continue
+
+            # Load a fresh pre-trained model for this group's training
+            group_model, _ = setup_model_and_tokenizer(
+                self.config.model_name,
+                num_labels=model.config.num_labels,
+                use_4bit=self.config.use_4bit
+            )
+            if not self.config.use_4bit and torch.cuda.is_available():
+                group_model.to(torch.device("cuda"))
+
+            # Create a new config and manager for this specific group training run
+            group_output_dir = f"{self.config.output_dir}/group_{group}"
+            # Use replace from dataclasses to create a new config object
+            group_config = replace(self.config, output_dir=group_output_dir)
+            group_trainer_manager = TrainingManager(group_config)
+
+            # Fine-tune on the group-specific data
+            group_trainer_manager.run_sft(group_model, tokenizer, group_train_ds, eval_ds)
+
+            # Calculate task vector for this group (on CPU to avoid device issues)
+            ft_state = {k: v.cpu() for k, v in group_model.state_dict().items()}
+            task_vector = {k: ft_state[k] - base_state[k] for k in base_state.keys() if k in ft_state}
+            task_vectors.append(task_vector)
+            
+            print(f"✅ Task vector calculated for group: {group}")
+            
+            # Clean up memory
+            del group_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        if not task_vectors:
+            print("⚠️ No task vectors were generated. Final model is the base model.")
+            return
+
+        # 3. Sum the task vectors
+        print("\n--- Summing task vectors ---")
+        summed_task_vector = {}
+        # Get keys from the first task vector
+        for k in task_vectors[0].keys():
+            # Sum up the tensors for key 'k' from all task vectors
+            summed_task_vector[k] = torch.stack([tv[k] for tv in task_vectors]).sum(dim=0)
+
+        # 4. Apply the summed task vector to the original model
+        print("--- Applying summed task vector to base model ---")
+        final_model_device = model.device
+        new_state_dict = {
+            k: base_state[k].to(final_model_device) + summed_task_vector.get(k, 0).to(final_model_device) 
+            for k in base_state.keys()
+        }
+        model.load_state_dict(new_state_dict)
+
+        # Save the final model with the applied task vector for inspection
+        task_vector_model_dir = f"{self.config.output_dir}_task_vector_model"
+        model.save_pretrained(task_vector_model_dir)
         
-        # Fine-tune the model
-        self.run_sft(model, tokenizer, train_ds, eval_ds)
-        
-        # Create task vector
-        ft_dir = self.config.output_dir
-        task_vector_path = f"{self.config.output_dir}_task_vector.pt"
-        
-        base_state = AutoModelForSequenceClassification.from_pretrained(base_dir).state_dict()
-        ft_state = AutoModelForSequenceClassification.from_pretrained(ft_dir).state_dict()
-        
-        task_vector = {k: ft_state[k] - base_state[k] for k in base_state.keys() if k in ft_state}
-        torch.save(task_vector, task_vector_path)
-        
-        print(f"✅ Task vector created and saved to {task_vector_path}")
+        print(f"✅ Task vector summation complete. Final model updated and saved to {task_vector_model_dir}")
 
 # =============================================================================
 # Fairness Evaluation
