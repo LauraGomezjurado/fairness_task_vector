@@ -20,8 +20,8 @@ export WANDB_API_KEY="7ff2b95cd90e0744a1d5408aaff9de4703d8478d" # <--- Insert KO
 #========== ★ ここに“固定値”を書く ==========
 METHOD="sft"
 OUTPUT_DIR="/sqfs/work/K2508/u6c686/fairness"
-SAMPLE_FRAC="0.01"
-EPOCHS="1"
+SAMPLE_FRAC="1"
+EPOCHS="3"
 
 #========== 実行ディレクトリ ==========
 cd "${ROOT_DIR}"

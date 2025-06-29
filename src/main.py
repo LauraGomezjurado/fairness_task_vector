@@ -81,8 +81,8 @@ class ExperimentConfig:
     method: str = "sft"  # sft, lora, task_vector
     sample_frac: float = 0.1
     epochs: int = 2
-    learning_rate: float = 2e-5
-    batch_size: int = 16
+    learning_rate: float = 1e-5
+    batch_size: int = 32
     output_dir: str = "./fairness_experiments"
     use_4bit: bool = False
     lora_r: int = 16
