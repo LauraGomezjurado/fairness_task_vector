@@ -47,6 +47,7 @@ from sklearn.metrics import confusion_matrix, classification_report
 import matplotlib.pyplot as plt
 import seaborn as sns
 import argparse
+import wandb
 try:
     from transformers import BitsAndBytesConfig
 except ImportError:
@@ -54,6 +55,11 @@ except ImportError:
 
 warnings.filterwarnings('ignore')
 
+#wandb log directory
+cache_dir = str(Path('./cache').resolve())
+os.makedirs(f'{cache_dir}/wandb', exist_ok=True)
+os.environ['WANDB_DIR'] = os.environ['WANDB_DATA_DIR'] = f'{cache_dir}/wandb'
+os.environ['WANDB_CACHE_DIR'] = os.environ['WANDB_CONFIG_DIR'] = os.environ['WANDB_DIR']
 # =============================================================================
 # Configuration & Data Classes
 # =============================================================================
@@ -373,13 +379,20 @@ class TrainingManager:
     def __init__(self, config: ExperimentConfig):
         self.config = config
         set_seed(config.seed)
+
+        if config.method == "sft":
+            self.save_dir = f"{self.config.output_dir}/sft_distilbert"
+        elif config.method == "lora":
+            self.save_dir = f"{self.config.output_dir}/lora_distilbert"
+        elif config.method == "task_vector":
+            self.save_dir = f"{self.config.output_dir}/task_vector_distilbert"
     
     def run_sft(self, model, tokenizer, train_ds, eval_ds) -> None:
         """Run standard fine-tuning."""
         print("🚀 Starting SFT training...")
-        
+
         training_args = TrainingArguments(
-            output_dir=self.config.output_dir,
+            output_dir=self.save_dir,
             num_train_epochs=self.config.epochs,
             learning_rate=self.config.learning_rate,
             per_device_train_batch_size=self.config.batch_size,
@@ -405,8 +418,8 @@ class TrainingManager:
         )
         
         trainer.train()
-        model.save_pretrained(self.config.output_dir)
-        print(f"✅ SFT training completed. Model saved to {self.config.output_dir}")
+        model.save_pretrained(self.save_dir)
+        print(f"✅ SFT training completed. Model saved to {self.save_dir}")
     
     def run_lora(self, model, tokenizer, train_ds, eval_ds) -> None:
         """Run LoRA fine-tuning."""
@@ -423,9 +436,9 @@ class TrainingManager:
         
         model = get_peft_model(model, lora_config)
         model.print_trainable_parameters()
-        
+
         training_args = TrainingArguments(
-            output_dir=self.config.output_dir,
+            output_dir=self.save_dir,
             num_train_epochs=self.config.epochs,
             learning_rate=self.config.learning_rate,
             per_device_train_batch_size=self.config.batch_size,
@@ -451,13 +464,14 @@ class TrainingManager:
         )
         
         trainer.train()
-        model.save_pretrained(self.config.output_dir)
-        print(f"✅ LoRA training completed. Model saved to {self.config.output_dir}")
+        model.save_pretrained(self.save_dir)
+        print(f"✅ LoRA training completed. Model saved to {self.save_dir}")
     
     def run_task_vector(self, model, tokenizer, train_ds, eval_ds) -> None:
         """Run task vector experiment by training on each group and summing vectors."""
         print("🚀 Starting Task Vector experiment...")
         from dataclasses import replace
+
 
         # 1. Save the base model state in memory
         base_state = {k: v.clone().cpu() for k, v in model.state_dict().items()}
@@ -467,6 +481,8 @@ class TrainingManager:
         print(f"Found groups for task vector training: {unique_groups}")
 
         task_vectors = []
+
+        original_save_dir = self.save_dir
 
         # 2. Train a model for each group and calculate its task vector
         for group in unique_groups:
@@ -499,6 +515,7 @@ class TrainingManager:
             group_trainer_manager = TrainingManager(group_config)
 
             # Fine-tune on the group-specific data
+            self.save_dir = f"{original_save_dir}/group_{group}"
             group_trainer_manager.run_sft(group_model, tokenizer, group_train_ds, eval_ds)
 
             # Calculate task vector for this group (on CPU to avoid device issues)
@@ -526,19 +543,21 @@ class TrainingManager:
             summed_task_vector[k] = torch.stack([tv[k] for tv in task_vectors]).sum(dim=0)
 
         # 4. Apply the summed task vector to the original model
-        print("--- Applying summed task vector to base model ---")
-        final_model_device = model.device
-        new_state_dict = {
-            k: base_state[k].to(final_model_device) + summed_task_vector.get(k, 0).to(final_model_device) 
-            for k in base_state.keys()
-        }
-        model.load_state_dict(new_state_dict)
+        for scale_factor in [.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
+            print("--- Applying summed task vector to base model ---")
+            final_model_device = model.device
+            new_state_dict = {
+                k: base_state[k].to(final_model_device) + summed_task_vector.get(k, 0).to(final_model_device) 
+                for k in base_state.keys()
+            }
+            model.load_state_dict(new_state_dict)
 
-        # Save the final model with the applied task vector for inspection
-        task_vector_model_dir = f"{self.config.output_dir}_task_vector_model"
-        model.save_pretrained(task_vector_model_dir)
+            # Save the final model with the applied task vector for inspection
+            task_vector_save_dir = f"{original_save_dir}/task_vector_scale_{scale_factor}"
+            os.makedirs(task_vector_save_dir, exist_ok=True)
+            model.save_pretrained(task_vector_save_dir)
         
-        print(f"✅ Task vector summation complete. Final model updated and saved to {task_vector_model_dir}")
+            print(f"✅ Task vector summation complete. Final model updated and saved to {task_vector_save_dir}")
 
 # =============================================================================
 # Fairness Evaluation
@@ -699,6 +718,12 @@ class FairnessExperiment:
             output_dir=output_dir,
             **kwargs
         )
+
+        wandb.init(
+            project=f"{model_name.split('-')[0]}_{dataset}_{method}", 
+            entity="llm_jp_pp",
+            config=vars(config),
+            )
         
         print(f"\n{'='*60}")
         print(f"🧪 Running Fairness Experiment")
@@ -747,11 +772,20 @@ class FairnessExperiment:
             raise ValueError(f"Unknown method: {method}")
         
         # Evaluate fairness
-        fairness_metrics = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
+        if method == "task_vector":
+            fairness_metrics = {}
+            for scale_factor in [.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
+                model_path = f"{trainer.save_dir}/task_vector_scale_{scale_factor}"
+                model = model.from_pretrained(model_path)
+                fairness_metrics[scale_factor] = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
+        else:
+            fairness_metrics = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
         
         # Store results
         exp_key = f"{method}_{dataset}_{model_name.split('/')[-1]}"
         self.results[exp_key] = fairness_metrics
+
+        wandb.log(fairness_metrics)
         
         # Print results
         self.print_results(fairness_metrics)
