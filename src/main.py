@@ -759,7 +759,7 @@ class FairnessExperiment:
         print(f"📊 Dataset loaded:")
         print(f"   Train samples: {len(dataset_dict['train'])}")
         print(f"   Test samples: {len(dataset_dict['test'])}")
-        print(f"   Groups in train: {set(dataset_dict['train']['group'])}")
+        # print(f"   Groups in train: {set(dataset_dict['train']['group'])}")
         
         # Setup model and tokenizer
         model, tokenizer = setup_model_and_tokenizer(
