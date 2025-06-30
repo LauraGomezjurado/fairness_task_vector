@@ -233,25 +233,26 @@ class DatasetProcessor:
                 # Default labels if no toxicity column
                 labels = [0] * len(batch[text_column])
             
-            groups = []
-            
+            THR = 0.5  # 例：しきい値
+            groups_list = []
+
             for i in range(len(labels)):
-                group = "no_group_mentioned"
+                g = []
                 for col in available_cols:
-                    if col in batch and batch[col][i] is not None:
-                        if isinstance(batch[col][i], (int, float)) and batch[col][i] > 0.5:
-                            group = col
-                            break
-                        elif isinstance(batch[col][i], bool) and batch[col][i]:
-                            group = col
-                            break
-                groups.append(group)
+                    v = batch[col][i]
+                    if isinstance(v, (int, float)) and v > THR:
+                        g.append(col)
+                    elif isinstance(v, bool) and v:
+                        g.append(col)
+                if not g:
+                    g = ["no_group_mentioned"]
+                groups_list.append(g)
             
             clean_test = [t if isinstance(t, str) else "" for t in batch[text_column]]
             return {
                 "text": clean_test,
                 "labels": labels,
-                "group": groups
+                "group": groups_list
             }
         
         processed = DatasetDict({
@@ -400,7 +401,7 @@ class TrainingManager:
             save_strategy="epoch",
             load_best_model_at_end=True,
             report_to="none",
-            logging_steps=100,
+            logging_steps=10,
             save_total_limit=2,
             remove_unused_columns=False,
             dataloader_drop_last=False,   # Add this line
@@ -475,7 +476,12 @@ class TrainingManager:
         base_state = {k: v.clone().cpu() for k, v in model.state_dict().items()}
         
         # Get unique groups from the training data
-        unique_groups = sorted(list(set(train_ds['group'])))
+        # フラット化: 各サンプルが list[str] または str を取り得る
+        # set comprehension で重複排除しつつユニークなグループ一覧を取得
+        unique_groups = sorted({
+            g for item in train_ds['group']
+            for g in (item if isinstance(item, list) else [item])
+        })
         print(f"Found groups for task vector training: {unique_groups}")
 
         task_vectors = []
@@ -571,17 +577,27 @@ class FairnessEvaluator:
     @staticmethod
     def compute_group_metrics(y_true: List[int], y_pred: List[int], groups: List[str]) -> Dict[str, Dict[str, float]]:
         """Compute per-group classification metrics."""
-        unique_groups = sorted(set(groups))
+        # フラット化: 各サンプルが list[str] または str を取り得る
+        # set comprehension で重複排除しつつユニークなグループ一覧を取得
+        unique_groups = sorted({
+            g for item in groups
+            for g in (item if isinstance(item, list) else [item])
+        })
+
         group_metrics = {}
-        
+
         for group in unique_groups:
             if group == "no_group_mentioned":
                 continue
-                
-            group_indices = [i for i, g in enumerate(groups) if g == group]
+
+            # 複数グループ対応: サンプルの group が list の場合は membership テスト
+            group_indices = [
+                i for i, gs in enumerate(groups)
+                if (group in gs if isinstance(gs, list) else gs == group)
+            ]
             if not group_indices:
                 continue
-                
+
             group_y_true = [y_true[i] for i in group_indices]
             group_y_pred = [y_pred[i] for i in group_indices]
             
