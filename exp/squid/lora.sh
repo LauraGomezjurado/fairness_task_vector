@@ -22,7 +22,7 @@ METHOD="lora"
 OUTPUT_DIR="/sqfs/work/K2508/u6c686/fairness"
 SAMPLE_FRAC="1"
 EPOCHS="5"
-
+SEED="43"
 #========== 実行ディレクトリ ==========
 cd "${ROOT_DIR}"
 
@@ -32,4 +32,5 @@ python3 -m src.main \
     --output_dir         "$OUTPUT_DIR" \
     --sample_frac        "$SAMPLE_FRAC" \
     --epochs             "$EPOCHS" \
+    --seed               "$SEED"
 
