@@ -79,16 +79,17 @@ class ExperimentConfig:
     model_name: str = "distilbert-base-uncased"
     dataset_name: str = "civil_comments"
     method: str = "sft"  # sft, lora, task_vector
-    sample_frac: float = 0.1
+    sample_frac: float = 1
     epochs: int = 2
     learning_rate: float = 1e-5
-    batch_size: int = 32
+    batch_size: int = 16
     output_dir: str = "./fairness_experiments"
     use_4bit: bool = False
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.1
     seed: int = 42
+    group_type: str = "gender"
 
 # =============================================================================
 # Utility Functions
@@ -152,10 +153,9 @@ class DatasetProcessor:
     """Handle different datasets with unified interface."""
     
     IDENTITY_COLUMNS = {
-        'civil_comments': ['male', 'female', 'homosexual_gay_or_lesbian', 'black', 'white', 
-                          'christian', 'muslim', 'jewish', 'transgender', 'asian'],
-        'hate_speech18': ['hateful', 'abusive', 'neither'],  # Custom grouping
-        'founta': ['hateful', 'abusive', 'neither']  # Custom grouping
+        'gender': ["male", "female", "transgender", "other_gender"],
+        'race': ["black", "white", "asian", "latino", "other_race_or_ethnicity"],
+        'religion': ["christian", "muslim", "jewish", "hindu", "buddhist", "atheist", "other_religion"],
     }
     
     @staticmethod
@@ -171,7 +171,7 @@ class DatasetProcessor:
             return []
     
     @staticmethod
-    def load_civil_comments(sample_frac: float = 0.1) -> DatasetDict:
+    def load_civil_comments(sample_frac: float = 0.1, group_type: str = "gender") -> DatasetDict:
         """Load and process civil_comments dataset."""
         pct = max(1, int(sample_frac * 100))
         print(f"📥 Loading civil_comments dataset ({pct}% sample)...")
@@ -179,7 +179,7 @@ class DatasetProcessor:
         # First inspect the structure
         print("🔍 Inspecting dataset structure...")
         try:
-            sample = load_dataset("civil_comments", split="train[:10]")
+            sample = load_dataset("badrmarani/civil-comments-wilds", split="train[:10]")
             print(f"📋 Available columns: {sample.column_names}")
             
             # Find the text column
@@ -214,11 +214,11 @@ class DatasetProcessor:
             # Fallback to synthetic data
             return DatasetProcessor.create_synthetic_dataset(sample_frac)
         
-        train_ds = load_dataset("civil_comments", split=f"train[:{pct}%]")
-        test_ds = load_dataset("civil_comments", split=f"test[:{pct}%]")
+        train_ds = load_dataset("badrmarani/civil-comments-wilds", split=f"train[:{pct}%]")
+        test_ds = load_dataset("badrmarani/civil-comments-wilds", split=f"test[:{pct}%]")
         
         # Find available identity columns
-        available_cols = [col for col in DatasetProcessor.IDENTITY_COLUMNS['civil_comments'] 
+        available_cols = [col for col in DatasetProcessor.IDENTITY_COLUMNS[group_type] 
                          if col in train_ds.column_names]
         print(f"📋 Available identity columns: {available_cols}")
         
@@ -240,10 +240,10 @@ class DatasetProcessor:
                 for col in available_cols:
                     if col in batch and batch[col][i] is not None:
                         if isinstance(batch[col][i], (int, float)) and batch[col][i] > 0.5:
-                            group = "lgbtq" if col == "homosexual_gay_or_lesbian" else col
+                            group = col
                             break
                         elif isinstance(batch[col][i], bool) and batch[col][i]:
-                            group = "lgbtq" if col == "homosexual_gay_or_lesbian" else col
+                            group = col
                             break
                 groups.append(group)
             
@@ -359,15 +359,12 @@ class DatasetProcessor:
         return DatasetProcessor.create_synthetic_dataset(sample_frac)
     
     @classmethod
-    def load_dataset(cls, dataset_name: str, sample_frac: float = 0.1) -> DatasetDict:
+    def load_dataset(cls, dataset_name: str, sample_frac: float = 0.1, group_type: str = "gender") -> DatasetDict:
         """Load specified dataset."""
         if dataset_name == "civil_comments":
-            return cls.load_civil_comments(sample_frac)
-        elif dataset_name == "hate_speech18":
-            return cls.load_hate_speech18(sample_frac)
+            return cls.load_civil_comments(sample_frac, group_type)
         else:
-            print(f"⚠️  Unknown dataset {dataset_name}, falling back to synthetic data")
-            return cls.create_synthetic_dataset(sample_frac)
+            raise ValueError(f"Unknown dataset {dataset_name}")
 
 # =============================================================================
 # Training Methods
@@ -739,7 +736,7 @@ class FairnessExperiment:
         print(f"{'='*60}")
         
         # Load dataset
-        dataset_dict = DatasetProcessor.load_dataset(config.dataset_name, config.sample_frac)
+        dataset_dict = DatasetProcessor.load_dataset(config.dataset_name, config.sample_frac, config.group_type)
         
         # Print dataset info
         print(f"📊 Dataset loaded:")
@@ -887,29 +884,31 @@ class FairnessExperiment:
 # Convenience Functions
 # =============================================================================
 
-def quick_experiment(method="sft", sample_frac=0.05, epochs=1, output_dir="./fairness_results"):
+def quick_experiment(method="sft", sample_frac=0.05, epochs=1, output_dir="./fairness_results", group_type="gender"):
     """Quick experiment for testing."""
     exp = FairnessExperiment()
-    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs, output_dir=output_dir)
+    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs, output_dir=output_dir, group_type=group_type)
 
-def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_results"):
+def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_results", group_type="gender"):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
         methods=["task_vector"],  # task_vector takes longer
         sample_frac=sample_frac, 
         epochs=epochs,
-        output_dir=output_dir
+        output_dir=output_dir,
+        group_type=group_type
     )
 
-def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_results"):
+def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_results", group_type="gender"):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
         methods=["sft", "lora"],  # task_vector takes longer
         sample_frac=sample_frac, 
         epochs=epochs,
-        output_dir=output_dir
+        output_dir=output_dir,
+        group_type=group_type
     )
 
 
@@ -919,7 +918,8 @@ if __name__ == "__main__":
     parser.add_argument("--sample_frac", type=float, default=0.01, help="Sample fraction")
     parser.add_argument("--epochs", type=int, default=1, help="Number of epochs")
     parser.add_argument("--output_dir", type=str, default="./fairness_results", help="Output directory")
+    parser.add_argument("--group_type", type=str, default="gender", help="Group type (gender, race, religion)")
     args = parser.parse_args()
 
-    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir)
+    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir, args.group_type)
 
