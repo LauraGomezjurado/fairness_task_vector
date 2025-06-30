@@ -497,7 +497,11 @@ class TrainingManager:
             print(f"\n--- Training for group: {group} ---")
             
             # Filter dataset for the current group
-            group_train_ds = train_ds.filter(lambda example: example['group'] == group, load_from_cache_file=False)
+            # グループ列が str でも list[str] でもヒットさせる
+            group_train_ds = train_ds.filter(
+                lambda example, grp=group: (grp in example['group']) if isinstance(example['group'], list) else (example['group'] == grp),
+                load_from_cache_file=False
+            )
             
             if len(group_train_ds) == 0:
                 print(f"Skipping group '{group}' due to no samples.")
@@ -901,12 +905,12 @@ class FairnessExperiment:
 # Convenience Functions
 # =============================================================================
 
-def quick_experiment(method="sft", sample_frac=0.05, epochs=1, output_dir="./fairness_results", group_type="gender"):
+def quick_experiment(method="sft", sample_frac=0.05, epochs=1, output_dir="./fairness_results", group_type="gender", seed=42):
     """Quick experiment for testing."""
     exp = FairnessExperiment()
-    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs, output_dir=output_dir, group_type=group_type)
+    return exp.run_experiment(method=method, sample_frac=sample_frac, epochs=epochs, output_dir=output_dir, group_type=group_type, seed=seed)
 
-def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_results", group_type="gender"):
+def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_results", group_type="gender", seed=42):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
@@ -914,10 +918,11 @@ def quick_taskvector_exp(sample_frac=0.01, epochs=1, output_dir="./fairness_resu
         sample_frac=sample_frac, 
         epochs=epochs,
         output_dir=output_dir,
-        group_type=group_type
+        group_type=group_type,
+        seed=seed
     )
 
-def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_results", group_type="gender"):
+def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_results", group_type="gender", seed=42):
     """Compare SFT, LoRA, and Task Vector methods."""
     exp = FairnessExperiment()
     return exp.compare_methods(
@@ -925,7 +930,8 @@ def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_result
         sample_frac=sample_frac, 
         epochs=epochs,
         output_dir=output_dir,
-        group_type=group_type
+        group_type=group_type,
+        seed=seed
     )
 
 
@@ -936,7 +942,8 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=1, help="Number of epochs")
     parser.add_argument("--output_dir", type=str, default="./fairness_results", help="Output directory")
     parser.add_argument("--group_type", type=str, default="gender", help="Group type (gender, race, religion)")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
 
-    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir, args.group_type)
+    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir, args.group_type, args.seed)
 
