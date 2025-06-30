@@ -247,8 +247,9 @@ class DatasetProcessor:
                             break
                 groups.append(group)
             
+            clean_test = [t if isinstance(t, str) else "" for t in batch[text_column]]
             return {
-                "text": batch[text_column],
+                "text": clean_test,
                 "labels": labels,
                 "group": groups
             }
