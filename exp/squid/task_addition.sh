@@ -1,10 +1,10 @@
 #!/bin/bash
 #------- qsub option -----------
-#PBS -q SQUID            #バッチリクエストを投入するキュー名の指定
+#PBS -q DBG            #バッチリクエストを投入するキュー名の指定
 #PBS --group=K2508      #所属するグループ名
 #PBS -m b                #バッチリクエスト実行開始時にメールを送信
 #PBS -l gpunum_job=1
-#PBS -l elapstim_req=05:00:00   #ジョブの最大実行時間の要求値  1時間の例
+#PBS -l elapstim_req=00:10:00   #ジョブの最大実行時間の要求値  1時間の例
 
 # ======== Module, Virtualenv and Other Dependencies ======
 # プロジェクトルートディレクトリを変数として設定
@@ -20,8 +20,8 @@ export WANDB_API_KEY="7ff2b95cd90e0744a1d5408aaff9de4703d8478d" # <--- Insert KO
 #========== ★ ここに“固定値”を書く ==========
 METHOD="task_vector"
 OUTPUT_DIR="/sqfs/work/K2508/u6c686/fairness"
-SAMPLE_FRAC="1"
-EPOCHS="5"
+SAMPLE_FRAC="0.001"
+EPOCHS="1"
 SEED="43"
 
 #========== 実行ディレクトリ ==========
@@ -35,4 +35,4 @@ python3 -m src.main \
     --epochs             "$EPOCHS" \
     --seed               "$SEED"
 
-    
+

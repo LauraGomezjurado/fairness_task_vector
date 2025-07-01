@@ -800,11 +800,15 @@ class FairnessExperiment:
         
         # Evaluate fairness
         if method == "task_vector":
+            train_fairness_metrics = {}
             fairness_metrics = {}
             for scale_factor in [.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
                 model_path = f"{trainer.save_dir}/task_vector_scale_{scale_factor}"
                 model = model.from_pretrained(model_path)
+                train_fairness_metrics[scale_factor] = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["train"])
                 fairness_metrics[scale_factor] = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
+
+            best_scale_factor = max(fairness_metrics, key=lambda x: fairness_metrics[x].accuracy)
         else:
             fairness_metrics = FairnessEvaluator.evaluate_model(model, tokenizer, tokenized_dataset["test"])
         
@@ -820,6 +824,7 @@ class FairnessExperiment:
                     "demographic_parity": result.demographic_parity,
                     "equalized_odds": result.equalized_odds,
                     "equal_opportunity": result.equal_opportunity,
+                    "best_scale_factor": best_scale_factor,
                 }
                 for group, metrics in result.group_metrics.items():
                     result_dict[f"{group}_accuracy"] = metrics["accuracy"]
