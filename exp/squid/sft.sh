@@ -22,8 +22,8 @@ METHOD="sft"
 OUTPUT_DIR="/sqfs/work/K2508/u6c686/fairness"
 SAMPLE_FRAC="1"
 EPOCHS="5"
-GROUP_TYPE="gender"
-SEED="43"
+GROUP_TYPE="race"
+SEED="42"
 #========== 実行ディレクトリ ==========
 cd "${ROOT_DIR}"
 
