@@ -105,10 +105,18 @@ def set_seed(seed: int = 42):
 
 def setup_model_and_tokenizer(model_name: str, num_labels: int = 2, use_4bit: bool = False):
     """Load model and tokenizer with optional quantization."""
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    # tokenizer = AutoTokenizer.from_pretrained(model_name)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name,
+        trust_remote_code=True          # ⭐ NEW for Qwen
+    )
+
     if tokenizer.pad_token is None:
+        # tokenizer.pad_token = tokenizer.eos_token
+        # Qwen ships only an EOS token – promote it to PAD as well
         tokenizer.pad_token = tokenizer.eos_token
     
+    # if use_4bit and BitsAndBytesConfig is not None:
     if use_4bit and BitsAndBytesConfig is not None:
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -116,17 +124,31 @@ def setup_model_and_tokenizer(model_name: str, num_labels: int = 2, use_4bit: bo
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4"
         )
+
+
         model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, 
-            num_labels=num_labels,
-            quantization_config=bnb_config,
-            device_map="auto"
+                model_name,
+                num_labels=num_labels,
+                quantization_config=bnb_config,   # or plain fp16 path
+                device_map="auto",
+                trust_remote_code=True,
         )
+
+        # NEW: make sure model knows the padding id
+        if model.config.pad_token_id is None:
+            model.config.pad_token_id = tokenizer.pad_token_id
+
     else:
+
         model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, 
-            num_labels=num_labels
+            model_name,
+            num_labels=num_labels,
+            trust_remote_code=True
         )
+        if model.config.model_type == "qwen" and not hasattr(model, "score"):
+            model.score = torch.nn.Linear(model.config.hidden_size, num_labels, bias=False)
+        model.config.pad_token_id = tokenizer.pad_token_id
+        
     
     return model, tokenizer
 
@@ -135,6 +157,7 @@ def setup_model_and_tokenizer(model_name: str, num_labels: int = 2, use_4bit: bo
 # =============================================================================
 
 from transformers import DataCollatorWithPadding
+
 
 class CustomDataCollator(DataCollatorWithPadding):
     def __call__(self, features):
@@ -397,6 +420,7 @@ class TrainingManager:
             per_device_train_batch_size=self.config.batch_size,
             per_device_eval_batch_size=self.config.batch_size * 2,
             weight_decay=0.01,
+            # eval_strategy="epoch",
             eval_strategy="epoch",
             save_strategy="epoch",
             load_best_model_at_end=True,
@@ -423,15 +447,24 @@ class TrainingManager:
     def run_lora(self, model, tokenizer, train_ds, eval_ds) -> None:
         """Run LoRA fine-tuning."""
         print("🚀 Starting LoRA training...")
-        
-        # Configure LoRA
+
+        is_qwen = "qwen" in self.config.model_name.lower()
+
+        # --- NEW --------------------------------------------------------
+        from peft import TaskType
+        # Use SEQ_CLS for sequence‑classification checkpoints,
+        # even if the underlying architecture is "qwen".
+        task_type = TaskType.SEQ_CLS
+        # ---------------------------------------------------------------
+
         lora_config = LoraConfig(
-            task_type=TaskType.SEQ_CLS,
-            r=self.config.lora_r,
-            lora_alpha=self.config.lora_alpha,
-            lora_dropout=self.config.lora_dropout,
-            target_modules=["q_lin", "v_lin"] if "distilbert" in self.config.model_name else ["query", "value"]
+            task_type      = task_type,
+            r              = self.config.lora_r,
+            lora_alpha     = self.config.lora_alpha,
+            lora_dropout   = self.config.lora_dropout,
+            target_modules = (["q_proj", "v_proj"] if is_qwen else ["query", "value"])
         )
+
         
         model = get_peft_model(model, lora_config)
         model.print_trainable_parameters()
@@ -725,6 +758,8 @@ class FairnessExperiment:
                       method: str = "sft",
                       dataset: str = "civil_comments", 
                       model_name: str = "distilbert-base-uncased",
+                    # model_name: str = "distilbert-base-uncased",
+
                       sample_frac: float = 0.1,
                       epochs: int = 2,
                       output_dir: str = "./fairness_results",
@@ -741,8 +776,9 @@ class FairnessExperiment:
             **kwargs
         )
 
+        safe_name = model_name.split('/')[-1].replace('/', '')
         wandb.init(
-            project=f"{model_name.split('-')[0]}_{dataset}_{method}", 
+            project = f"{safe_name}{dataset}_{method}", 
             entity="llm_jp_pp",
             config=vars(config),
             )
@@ -836,6 +872,44 @@ class FairnessExperiment:
                 result_dict["scale_factor"] = alpha
                 wandb.log(result_dict)
                 self.print_results(result)
+
+                # --------------------------------------------------------------------------
+                # ⬇⬇⬇  INSERT *right after* the `for alpha in [...]` loop for task_vector  ⬇⬇⬇
+                # --------------------------------------------------------------------------
+
+                # ---- 1. pick the alpha with best fairness scores -------------------------
+                best_dpd_alpha = min(fairness_metrics,
+                                    key=lambda a: fairness_metrics[a].demographic_parity)
+                best_eod_alpha = min(fairness_metrics,
+                                    key=lambda a: fairness_metrics[a].equalized_odds)
+
+                # if they differ, choose the one with the better harmonic mean of (DPD,EOD)
+                if best_dpd_alpha == best_eod_alpha:
+                    selected_alpha = best_dpd_alpha
+                else:
+                    def hm(a):
+                        m = fairness_metrics[a]
+                        return 2 / (m.demographic_parity + m.equalized_odds + 1e-9)
+                    selected_alpha = max({best_dpd_alpha, best_eod_alpha}, key=hm)
+
+                selected = fairness_metrics[selected_alpha]
+
+                # ---- 2. make this the single comparable entry ----------------------------
+                self.results[exp_key] = selected        # so compare_methods uses it
+                wandb.log({                             # optional: one tidy row in W&B
+                    "selected_alpha":         selected_alpha,
+                    "sel_overall_accuracy":   selected.accuracy,
+                    "sel_demographic_parity": selected.demographic_parity,
+                    "sel_equalized_odds":     selected.equalized_odds})
+
+                print("\n⭐  FINAL PICK for Task‑Arithmetic")
+                print(f"   α = {selected_alpha:.1f}  |  "
+                    f"Accuracy = {selected.accuracy:.3f}  |  "
+                    f"DPD = {selected.demographic_parity:.3f}  |  "
+                    f"EOD = {selected.equalized_odds:.3f}")
+                self.print_results(selected)
+                # --------------------------------------------------------------------------
+
         else:
             results_dict = {
                 "overall_accuracy": fairness_metrics.accuracy,
@@ -932,7 +1006,7 @@ def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_result
     exp = FairnessExperiment()
     return exp.compare_methods(
         methods=["sft", "lora"],  # task_vector takes longer
-        sample_frac=sample_frac, 
+        sample_frac=sample_frac, eval_strategy="epoch",
         epochs=epochs,
         output_dir=output_dir,
         group_type=group_type,
@@ -942,13 +1016,30 @@ def compare_all_methods(sample_frac=0.1, epochs=2, output_dir="./fairness_result
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fairness Experiment Runner")
-    parser.add_argument("--method", type=str, default="sft", help="Training method (sft, lora, task_vector)")
-    parser.add_argument("--sample_frac", type=float, default=0.01, help="Sample fraction")
-    parser.add_argument("--epochs", type=int, default=1, help="Number of epochs")
-    parser.add_argument("--output_dir", type=str, default="./fairness_results", help="Output directory")
-    parser.add_argument("--group_type", type=str, default="gender", help="Group type (gender, race, religion)")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--method",      type=str,   default="sft",
+                        choices=["sft", "lora", "task_vector"])
+    parser.add_argument("--dataset",     type=str,   default="civil_comments")
+    parser.add_argument("--model_name",  type=str,   default="distilbert-base-uncased")
+    parser.add_argument("--sample_frac", type=float, default=0.01)
+    parser.add_argument("--epochs",      type=int,   default=1)
+    parser.add_argument("--output_dir",  type=str,   default="./fairness_results")
+    parser.add_argument("--group_type",  type=str,   default="gender")
+    parser.add_argument("--seed",        type=int,   default=42)
+    parser.add_argument("--use_4bit",    action="store_true")
     args = parser.parse_args()
 
-    quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir, args.group_type, args.seed)
+    FairnessExperiment().run_experiment(
+        method       = args.method,
+        dataset      = args.dataset,
+        model_name   = args.model_name,
+        sample_frac  = args.sample_frac,
+        epochs       = args.epochs,
+        output_dir   = args.output_dir,
+        group_type   = args.group_type,
+        seed         = args.seed,
+        use_4bit     = args.use_4bit
+    )
+
+
+    # quick_experiment(args.method, args.sample_frac, args.epochs, args.output_dir, args.group_type, args.seed)
 
