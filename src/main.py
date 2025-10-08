@@ -194,7 +194,7 @@ class DatasetProcessor:
             return []
     
     @staticmethod
-    def load_civil_comments(sample_frac: float = 0.1, group_type: str = "gender") -> DatasetDict:
+    def load_civil_comments(sample_frac: float = 1.0, group_type: str = "gender") -> DatasetDict:
         """Load and process civil_comments dataset."""
         pct = max(1, int(sample_frac * 100))
         print(f"📥 Loading civil_comments dataset ({pct}% sample)...")
@@ -286,7 +286,7 @@ class DatasetProcessor:
         return processed
     
     @staticmethod
-    def create_synthetic_dataset(sample_frac: float = 0.1) -> DatasetDict:
+    def create_synthetic_dataset(sample_frac: float = 1.0) -> DatasetDict:
         """Create synthetic dataset for testing when real dataset fails."""
         print("🔧 Creating synthetic dataset for testing...")
         
@@ -345,7 +345,7 @@ class DatasetProcessor:
         })
     
     @staticmethod
-    def load_hate_speech18(sample_frac: float = 0.1) -> DatasetDict:
+    def load_hate_speech18(sample_frac: float = 1.0) -> DatasetDict:
         """Load and process hate_speech18 dataset."""
         print(f"📥 Loading hate_speech18 dataset...")
         
@@ -384,7 +384,7 @@ class DatasetProcessor:
         return DatasetProcessor.create_synthetic_dataset(sample_frac)
     
     @classmethod
-    def load_dataset(cls, dataset_name: str, sample_frac: float = 0.1, group_type: str = "gender") -> DatasetDict:
+    def load_dataset(cls, dataset_name: str, sample_frac: float = 1.0, group_type: str = "gender") -> DatasetDict:
         """Load specified dataset."""
         if dataset_name == "civil_comments":
             return cls.load_civil_comments(sample_frac, group_type)
@@ -549,15 +549,21 @@ class TrainingManager:
             if not self.config.use_4bit and torch.cuda.is_available():
                 group_model.to(torch.device("cuda"))
 
-            # Create a new config and manager for this specific group training run
-            group_output_dir = f"{self.config.output_dir}/group_{group}"
-            # Use replace from dataclasses to create a new config object
-            group_config = replace(self.config, output_dir=group_output_dir)
-            group_trainer_manager = TrainingManager(group_config)
-
             # Fine-tune on the group-specific data
-            self.save_dir = f"{original_save_dir}/group_{group}"
+            group_save_dir = f"{original_save_dir}/group_{group}"
+            os.makedirs(group_save_dir, exist_ok=True)
+            
+            # Create a new config with the correct save directory
+            group_config = replace(self.config, output_dir=group_save_dir)
+            group_trainer_manager = TrainingManager(group_config)
             group_trainer_manager.run_sft(group_model, tokenizer, group_train_ds, eval_ds)
+            
+            # Verify the model was saved
+            expected_model_path = f"{group_save_dir}/sft_distilbert"
+            if os.path.exists(f"{expected_model_path}/pytorch_model.bin") or os.path.exists(f"{expected_model_path}/model.safetensors"):
+                print(f"   ✅ Group model saved successfully: {expected_model_path}")
+            else:
+                print(f"   ⚠️  Group model may not have saved properly: {expected_model_path}")
 
             # Calculate task vector for this group (on CPU to avoid device issues)
             ft_state = {k: v.cpu() for k, v in group_model.state_dict().items()}
@@ -598,6 +604,12 @@ class TrainingManager:
             task_vector_save_dir = f"{original_save_dir}/task_vector_scale_{scale_factor}"
             os.makedirs(task_vector_save_dir, exist_ok=True)
             model.save_pretrained(task_vector_save_dir)
+            
+            # Verify the task vector model was saved
+            if os.path.exists(f"{task_vector_save_dir}/pytorch_model.bin") or os.path.exists(f"{task_vector_save_dir}/model.safetensors"):
+                print(f"   ✅ Task vector scale {scale_factor} saved successfully: {task_vector_save_dir}")
+            else:
+                print(f"   ⚠️  Task vector scale {scale_factor} may not have saved properly: {task_vector_save_dir}")
         
             print(f"✅ Task vector summation complete. Final model updated and saved to {task_vector_save_dir}")
 
